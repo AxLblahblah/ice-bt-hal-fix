@@ -1,7 +1,7 @@
 id=ice_bt_hal_fix
 name=ice Bluetooth HAL fix (LE_CREATE_CONNECTION)
-version=v1.0
-versionCode=1
+version=v1.1
+versionCode=2
 author=AxLblahblah
-description=Fixes com.android.bluetooth crash-loop on LE pairing for Redmi A1/A1+ (ice, LOS 22.2). Replaces /vendor/bin/hw/android.hardware.bluetooth-service.mediatek with a build that rewrites/drops the spurious LE_CREATE_CONNECTION (0x200D) Command Complete emitted by the MTK connsys firmware. Needs Magisk 20.4+.
+description=Fixes com.android.bluetooth crash-loop on LE pairing for Redmi A1/A1+ (ice, LOS 22.2). Replaces /vendor/bin/hw/android.hardware.bluetooth-service.mediatek with a build that rewrites/drops the spurious LE_CREATE_CONNECTION (0x200D) Command Complete emitted by the MTK connsys firmware. Also enables the classic Bluetooth profiles (A2DP/AVRCP/HFP/HID/OPP/PBAP/MAP) that Android 15 leaves off by default. Needs Magisk 20.4+.
 updateJson=

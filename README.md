@@ -44,6 +44,10 @@ reporting).
 
 - sets `ro.vendor.bluetooth.workaround.spurious_le_create_connection=1`
   (`system.prop` + `post-fs-data.sh`);
+- sets `bluetooth.profile.*.enabled=true` for the classic profiles (A2DP,
+  AVRCP, HFP, HID, OPP, PBAP, MAP, battery service). Android 15's Bluetooth
+  module defaults **all** of these to disabled; without them devices bond but
+  never connect (`A2dpService: getA2dpService(): service is null`);
 - replaces `/vendor/bin/hw/android.hardware.bluetooth-service.mediatek` with a
   patched build (magic mount, no modification of the vendor partition).
 
