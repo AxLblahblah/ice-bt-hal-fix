@@ -1,0 +1,279 @@
+From f3cfdf43374cdfcb9c70ca069d360eeda96c1bac Mon Sep 17 00:00:00 2001
+From: Vibe Agent <vibe@mistral.ai>
+Date: Fri, 18 Dec 2026 15:29:49 +0000
+Subject: [PATCH] bluetooth: Filter spurious LE_CREATE_CONNECTION Command
+ Complete
+
+MediaTek connsys controllers intermittently answer LE_CREATE_CONNECTION
+(0x200D) - a status command - with a Command Complete event. The GD HCI
+layer treats an unexpected Command Complete as fatal and aborts
+com.android.bluetooth, killing Bluetooth whenever a LE pairing starts:
+
+  system/gd/hci/hci_layer.cc:261 handle_command_response:
+    LE_CREATE_CONNECTION(0x200d) was not expecting complete event
+
+Add a property-gated FirmwareWorkarounds filter (same pattern as the
+existing sniff subrating / erroneous data reporting workarounds). When
+ro.vendor.bluetooth.workaround.spurious_le_create_connection is set:
+
+- Track host-originated LE_CREATE_CONNECTION commands and the Command
+  Status already forwarded for them (cleared on HCI_Reset).
+- A Command Complete for 0x200D while the stack still waits for the
+  command status is rewritten into a spec-compliant Command Status with
+  the same status byte.
+- Any other (stale or synthesized) Command Complete for 0x200D is
+  dropped before it can reach the stack.
+
+Testing: filter logic unit-tested (disabled passthrough, synthesized
+complete dropped, violating complete rewritten, stale duplicate
+dropped, HCI_RESET clears tracking, unrelated events untouched); HAL
+binary builds for arm32 with the NDK against android_hardware_interfaces
+lineage-22.2.
+
+Co-authored-by: AxLblahblah <284277213+AxLblahblah@users.noreply.github.com>
+---
+ aidl/bluetooth/Android.bp              |  1 +
+ aidl/bluetooth/firmware_workarounds.cc | 89 ++++++++++++++++++++++++++
+ aidl/bluetooth/firmware_workarounds.h  | 57 +++++++++++++++++
+ aidl/bluetooth/vendor_interface.cc     | 17 +++--
+ aidl/bluetooth/vendor_interface.h      |  3 +
+ 5 files changed, 163 insertions(+), 4 deletions(-)
+ create mode 100644 aidl/bluetooth/firmware_workarounds.cc
+ create mode 100644 aidl/bluetooth/firmware_workarounds.h
+
+diff --git a/aidl/bluetooth/Android.bp b/aidl/bluetooth/Android.bp
+index 59418f1..03284e8 100755
+--- a/aidl/bluetooth/Android.bp
++++ b/aidl/bluetooth/Android.bp
+@@ -32,6 +32,7 @@ cc_library_static {
+         "BluetoothHci.cpp",
+         "vendor_interface.cc",
+         "bluetooth_address.cc",
++        "firmware_workarounds.cc",
+     ],
+ }
+ 
+diff --git a/aidl/bluetooth/firmware_workarounds.cc b/aidl/bluetooth/firmware_workarounds.cc
+new file mode 100644
+index 0000000..5049af9
+--- /dev/null
++++ b/aidl/bluetooth/firmware_workarounds.cc
+@@ -0,0 +1,89 @@
++//
++// Copyright (C) 2026 The LineageOS Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//
++
++#include "firmware_workarounds.h"
++
++#include <cutils/properties.h>
++
++#include "log/log.h"
++
++namespace aidl::android::hardware::bluetooth::impl {
++
++static const char kSpuriousLeCreateConnectionWorkaroundProperty[] =
++    "ro.vendor.bluetooth.workaround.spurious_le_create_connection";
++
++FirmwareWorkarounds::FirmwareWorkarounds()
++    : spurious_le_create_connection_(property_get_bool(
++          kSpuriousLeCreateConnectionWorkaroundProperty, false)) {}
++
++void FirmwareWorkarounds::OnCommand(const uint8_t* data, size_t length) {
++  if (!spurious_le_create_connection_ || length < 2) {
++    return;
++  }
++
++  uint16_t opcode = data[0] | (data[1] << 8);
++  if (opcode == kHciReset) {
++    le_create_connection_sent_ = false;
++    le_create_connection_status_forwarded_ = false;
++  } else if (opcode == kLeCreateConnection) {
++    le_create_connection_sent_ = true;
++    le_create_connection_status_forwarded_ = false;
++  }
++}
++
++std::optional<std::vector<uint8_t>> FirmwareWorkarounds::HandleEvent(
++    const std::vector<uint8_t>& event) {
++  if (!spurious_le_create_connection_ || event.size() < kEventHeaderSize + kEventPayloadSize) {
++    return event;
++  }
++
++  if (event[0] == kCommandStatusEvent) {
++    uint16_t opcode = event[kEventHeaderSize + 2] | (event[kEventHeaderSize + 3] << 8);
++    if (opcode == kLeCreateConnection) {
++      le_create_connection_status_forwarded_ = true;
++    }
++    return event;
++  }
++
++  if (event[0] != kCommandCompleteEvent) {
++    return event;
++  }
++
++  uint16_t opcode = event[kEventHeaderSize + 1] | (event[kEventHeaderSize + 2] << 8);
++  if (opcode != kLeCreateConnection) {
++    return event;
++  }
++
++  if (!le_create_connection_sent_) {
++    ALOGW("Dropping stale Command Complete for LE_CREATE_CONNECTION (0x200D)");
++    return std::nullopt;
++  }
++
++  if (le_create_connection_status_forwarded_) {
++    ALOGW("Dropping duplicate Command Complete for LE_CREATE_CONNECTION (0x200D)");
++    return std::nullopt;
++  }
++
++  // The controller answered a status command with Command Complete instead of
++  // Command Status. Rewrite it so the stack sees a spec-compliant response.
++  uint8_t status = event[kEventHeaderSize + 3];
++  ALOGW("Rewriting Command Complete for LE_CREATE_CONNECTION (0x200D) into "
++        "Command Status (0x%02X)", status);
++  le_create_connection_status_forwarded_ = true;
++  return std::vector<uint8_t>{kCommandStatusEvent, 0x04, status, 0x01, 0x0D, 0x20};
++}
++
++}  // namespace aidl::android::hardware::bluetooth::impl
+diff --git a/aidl/bluetooth/firmware_workarounds.h b/aidl/bluetooth/firmware_workarounds.h
+new file mode 100644
+index 0000000..7dca6f3
+--- /dev/null
++++ b/aidl/bluetooth/firmware_workarounds.h
+@@ -0,0 +1,57 @@
++//
++// Copyright (C) 2026 The LineageOS Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//
++
++#pragma once
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++namespace aidl::android::hardware::bluetooth::impl {
++
++// Works around MediaTek connsys controllers that occasionally emit a
++// spec-violating Command Complete event for LE_CREATE_CONNECTION (0x200D),
++// a status command. The GD HCI layer aborts com.android.bluetooth when it
++// receives a Command Complete for a command that is not expecting one:
++//   system/gd/hci/hci_layer.cc handle_command_response:
++//     LE_CREATE_CONNECTION(0x200d) was not expecting complete event
++// Depending on whether the host is still waiting for the command status,
++// the event is rewritten into a spec-compliant Command Status or dropped.
++class FirmwareWorkarounds {
++ public:
++  FirmwareWorkarounds();
++
++  void OnCommand(const uint8_t* data, size_t length);
++
++  // Returns the event to forward to the stack, or std::nullopt to drop it.
++  std::optional<std::vector<uint8_t>> HandleEvent(
++      const std::vector<uint8_t>& event);
++
++ private:
++  static constexpr uint8_t kCommandCompleteEvent = 0x0E;
++  static constexpr uint8_t kCommandStatusEvent = 0x0F;
++  static constexpr size_t kEventHeaderSize = 2;
++  static constexpr size_t kEventPayloadSize = 4;
++
++  static constexpr uint16_t kHciReset = (0x03 << 10) | 0x0003;
++  static constexpr uint16_t kLeCreateConnection = (0x08 << 10) | 0x000D;
++
++  bool spurious_le_create_connection_;
++  bool le_create_connection_sent_{false};
++  bool le_create_connection_status_forwarded_{false};
++};
++
++}  // namespace aidl::android::hardware::bluetooth::impl
+diff --git a/aidl/bluetooth/vendor_interface.cc b/aidl/bluetooth/vendor_interface.cc
+index 4bfab93..477d205 100755
+--- a/aidl/bluetooth/vendor_interface.cc
++++ b/aidl/bluetooth/vendor_interface.cc
+@@ -306,6 +306,10 @@ size_t VendorInterface::Send(PacketType type, const uint8_t* data,
+   std::unique_lock<std::mutex> lock(wakeup_mutex_);
+   recent_activity_flag = true;
+ 
++  if (type == PacketType::COMMAND) {
++    workarounds_.OnCommand(data, length);
++  }
++
+   if (lpm_wake_deasserted == true) {
+     // Restart the timer.
+     fd_watcher_.ConfigureTimeout(std::chrono::milliseconds(lpm_timeout_ms),
+@@ -360,17 +364,22 @@ void VendorInterface::OnTimeout() {
+ 
+ void VendorInterface::HandleIncomingEvent(
+     const std::vector<uint8_t>& hci_packet) {
++  auto filtered_event = workarounds_.HandleEvent(hci_packet);
++  if (!filtered_event.has_value()) {
++    return;
++  }
++
+   if (internal_command.cb != nullptr &&
+-      internal_command_event_match(hci_packet)) {
+-    HC_BT_HDR* bt_hdr =
+-        WrapPacketAndCopy(static_cast<uint16_t>(PacketType::EVENT), hci_packet);
++      internal_command_event_match(*filtered_event)) {
++    HC_BT_HDR* bt_hdr = WrapPacketAndCopy(static_cast<uint16_t>(PacketType::EVENT),
++                                          *filtered_event);
+ 
+     // The callbacks can send new commands, so don't zero after calling.
+     tINT_CMD_CBACK saved_cb = internal_command.cb;
+     internal_command.cb = nullptr;
+     saved_cb(bt_hdr);
+   } else {
+-    event_cb_(hci_packet);
++    event_cb_(*filtered_event);
+   }
+ }
+ 
+diff --git a/aidl/bluetooth/vendor_interface.h b/aidl/bluetooth/vendor_interface.h
+index c209d90..291b860 100755
+--- a/aidl/bluetooth/vendor_interface.h
++++ b/aidl/bluetooth/vendor_interface.h
+@@ -23,6 +23,7 @@
+ #include "async_fd_watcher.h"
+ #include "bluetooth_address.h"
+ #include "bt_vendor_lib.h"
++#include "firmware_workarounds.h"
+ #include "hci_internals.h"
+ #include "hci_packetizer.h"
+ 
+@@ -72,6 +73,8 @@ class VendorInterface {
+ 
+   PacketReadCallback event_cb_;
+ 
++  FirmwareWorkarounds workarounds_;
++
+   FirmwareStartupTimer* firmware_startup_timer_ = nullptr;
+ };
+ 
+-- 
+2.47.3
+

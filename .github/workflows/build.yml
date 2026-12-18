@@ -1,0 +1,44 @@
+name: Build ice Bluetooth HAL fix (Magisk module)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'build.sh'
+      - 'patches/**'
+      - 'shims/**'
+      - 'stubs/**'
+      - 'test/**'
+      - 'module/**'
+      - '.github/workflows/build.yml'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y g++ zip
+
+      - name: Build and test
+        run: ./build.sh
+
+      - name: Upload module artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ice-bt-hal-fix
+          path: |
+            out/ice-bt-hal-fix.zip
+            out/android.hardware.bluetooth-service.mediatek
+
+      - name: Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/ice-bt-hal-fix.zip
